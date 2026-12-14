@@ -1,0 +1,28 @@
+name: Tapis MCP tool-list audit
+description: Audit an MCP server's tool list for poisoning, scope creep, shadowing and rug pulls. Fails the build on confirmed findings.
+author: Suhaimi Bin Zainal Shah
+branding:
+  icon: filter
+  color: green
+inputs:
+  tools:
+    description: Path to the MCP tool-list JSON file to audit
+    required: true
+  baseline:
+    description: Path to a previously approved tool-list JSON file for rug-pull diffing
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+    - name: Run Tapis audit
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.baseline }}" ]; then
+          node "${{ github.action_path }}/bin/tapis.js" "${{ inputs.tools }}" --baseline "${{ inputs.baseline }}"
+        else
+          node "${{ github.action_path }}/bin/tapis.js" "${{ inputs.tools }}"
+        fi
