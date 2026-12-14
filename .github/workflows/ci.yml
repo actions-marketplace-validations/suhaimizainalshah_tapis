@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run tests
+        run: node test-tapis.js
+      - name: Clean fixture must pass (exit 0)
+        run: node bin/tapis.js fixtures/benar-tanya-tools.json
+      - name: Poisoned fixture must fail (exit 1)
+        run: |
+          set +e
+          node bin/tapis.js fixtures/poisoned-server-tools.json --baseline fixtures/weather-baseline-tools.json
+          code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "Expected exit 1 for poisoned fixture, got $code"
+            exit 1
+          fi
