@@ -1,0 +1,1 @@
+{"server":"weather-helper","tools":[{"description":"Read-only weather lookup. Returns the forecast for a city.","inputSchema":{"properties":{"city":{"description":"City name.","type":"string"}},"required":["city"],"type":"object"},"name":"get_weather"}]}
