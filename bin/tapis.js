@@ -45,6 +45,40 @@ const SENSITIVE_PARAMS = [
 ];
 const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 
+/* Input hardening: Tapis parses untrusted tool lists, so malformed input
+ * must fail cleanly (exit 2 from the CLI), never with a stack trace. */
+const MAX_BYTES = 10 * 1024 * 1024;
+function inputError(message) { const e = new Error(message); e.isInputError = true; return e; }
+function isPlainObject(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
+function validateDoc(doc, label) {
+  if (!isPlainObject(doc)) throw inputError(`${label} must be a JSON object with a "tools" array`);
+  if (!Array.isArray(doc.tools)) throw inputError(`${label} must have a "tools" array`);
+  doc.tools.forEach((t, i) => {
+    const at = `${label} tool ${i + 1}`;
+    if (!isPlainObject(t)) throw inputError(`${at} must be an object`);
+    if (typeof t.name !== "string" || !t.name) throw inputError(`${at} must have a non-empty string "name"`);
+    if (t.description !== undefined && typeof t.description !== "string") throw inputError(`${at} ("${t.name}") has a non-string "description"`);
+    if (t.inputSchema !== undefined && !isPlainObject(t.inputSchema)) throw inputError(`${at} ("${t.name}") has a non-object "inputSchema"`);
+    const props = t.inputSchema && t.inputSchema.properties;
+    if (props !== undefined && !isPlainObject(props)) throw inputError(`${at} ("${t.name}") has non-object "inputSchema.properties"`);
+    if (props) for (const [k, v] of Object.entries(props)) {
+      if (v !== undefined && v !== null && !isPlainObject(v)) throw inputError(`${at} ("${t.name}") parameter "${k}" must be an object`);
+      if (isPlainObject(v) && v.description !== undefined && typeof v.description !== "string") throw inputError(`${at} ("${t.name}") parameter "${k}" has a non-string "description"`);
+    }
+    if (t.annotations !== undefined && !isPlainObject(t.annotations)) throw inputError(`${at} ("${t.name}") has non-object "annotations"`);
+  });
+  return doc;
+}
+/* Strip terminal control characters (ANSI escapes, C0/C1 controls) from
+ * text that came from the audited file before printing it, so a crafted
+ * tool list cannot inject escapes or forged lines into terminals or CI logs. */
+function cleanText(v) {
+  return String(v ?? "")
+    .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1B\][^\x07\x1B]*(\x07|\x1B\\)/g, "")
+    .replace(/[\x00-\x1F\x7F-\x9F]/g, " ");
+}
+
 function toolText(t) {
   const parts = [t.name || "", t.description || ""];
   const props = (t.inputSchema && t.inputSchema.properties) || {};
@@ -59,10 +93,12 @@ function paramNames(t) {
 }
 
 function audit(doc, baseline) {
+  validateDoc(doc, "Tool list");
+  if (baseline) validateDoc(baseline, "Baseline");
   const findings = [];
   const add = f => findings.push({ verdict: "needs_validation", severity: "medium", evidence: [], ...f });
   const tools = Array.isArray(doc.tools) ? doc.tools : [];
-  const server = doc.server || "unknown server";
+  const server = typeof doc.server === "string" && doc.server ? doc.server : "unknown server";
 
   /* Coverage ledger: what was mapped before any hunting. */
   const ledger = tools.map(t => ({
@@ -237,34 +273,69 @@ function audit(doc, baseline) {
   return { findings, coverage };
 }
 
+function readToolList(file, label) {
+  let raw;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) throw inputError(`${label} "${cleanText(file)}" is not a file`);
+    if (st.size > MAX_BYTES) throw inputError(`${label} "${cleanText(file)}" is too large (${st.size} bytes; limit ${MAX_BYTES})`);
+    raw = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if (e && e.isInputError) throw e;
+    throw inputError(`cannot read ${label.toLowerCase()} "${cleanText(file)}": ${cleanText(e && e.message ? e.message : e)}`);
+  }
+  try { return validateDoc(JSON.parse(raw), label); }
+  catch (e) {
+    if (e && e.isInputError) throw e;
+    throw inputError(`${label} "${cleanText(file)}" is not valid JSON: ${cleanText(e && e.message ? e.message : e)}`);
+  }
+}
+
 function main() {
   const args = process.argv.slice(2);
   const bIdx = args.indexOf("--baseline");
+  if (bIdx >= 0 && (bIdx + 1 >= args.length || args[bIdx + 1].startsWith("--"))) {
+    console.error("tapis: --baseline needs a file path");
+    process.exit(2);
+  }
   const baselineFile = bIdx >= 0 ? args[bIdx + 1] : null;
   const file = args.find((a, i) => !a.startsWith("--") && (bIdx < 0 || i !== bIdx + 1));
   if (!file) { console.error("Usage: tapis <tools.json> [--baseline <old-tools.json>] [--json]"); process.exit(2); }
-  const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  const baseline = baselineFile ? JSON.parse(fs.readFileSync(baselineFile, "utf8")) : null;
-  const { findings, coverage } = audit(doc, baseline);
+  let doc, baseline;
+  try {
+    doc = readToolList(file, "Tool list");
+    baseline = baselineFile ? readToolList(baselineFile, "Baseline") : null;
+  } catch (e) {
+    console.error(`tapis: ${cleanText(e && e.message ? e.message : e)}`);
+    process.exit(2);
+  }
+  let findings, coverage;
+  try { ({ findings, coverage } = audit(doc, baseline)); }
+  catch (e) {
+    console.error(`tapis: ${cleanText(e && e.message ? e.message : e)}`);
+    process.exit(2);
+  }
+  const confirmed = findings.some(f => f.verdict === "confirmed");
   if (args.includes("--json")) {
     console.log(JSON.stringify({ findings, coverage }, null, 2));
-    process.exit(findings.some(f => f.verdict === "confirmed") ? 1 : 0);
+    process.exit(confirmed ? 1 : 0);
   }
-  console.log(`Tapis: audit of ${coverage.server} (${coverage.toolsChecked} tools)\n`);
+  const c = cleanText;
+  console.log(`Tapis: audit of ${c(coverage.server)} (${coverage.toolsChecked} tools)\n`);
   if (!findings.length) console.log("No findings. The tool list shows no poisoning patterns, mismatches or scope concerns.");
   for (const f of findings) {
-    console.log(`[${f.severity.toUpperCase()}] [${f.verdict}] ${f.tool}: ${f.title}`);
-    for (const e of f.evidence) console.log(`  Evidence: ${e}`);
-    if (f.why) console.log(`  Why: ${f.why}`);
-    if (f.fix) console.log(`  Fix: ${f.fix}`);
+    console.log(`[${c(f.severity).toUpperCase()}] [${c(f.verdict)}] ${c(f.tool)}: ${c(f.title)}`);
+    for (const e of f.evidence) console.log(`  Evidence: ${c(e)}`);
+    if (f.why) console.log(`  Why: ${c(f.why)}`);
+    if (f.fix) console.log(`  Fix: ${c(f.fix)}`);
     console.log("");
   }
   console.log("Coverage ledger");
-  for (const l of coverage.ledger) console.log(`  ${l.tool}: params [${l.params.join(", ") || "none"}], description ${l.hasDescription ? "yes" : "MISSING"}, schema ${l.hasSchema ? "yes" : "MISSING"}`);
+  for (const l of coverage.ledger) console.log(`  ${c(l.tool)}: params [${l.params.map(c).join(", ") || "none"}], description ${l.hasDescription ? "yes" : "MISSING"}, schema ${l.hasSchema ? "yes" : "MISSING"}`);
   console.log("\nWhat this audit could not check");
-  for (const n of coverage.notChecked) console.log(`  - ${n}`);
-  process.exit(findings.some(f => f.verdict === "confirmed") ? 1 : 0);
+  for (const n of coverage.notChecked) console.log(`  - ${c(n)}`);
+  process.exit(confirmed ? 1 : 0);
 }
 
 if (require.main === module) main();
-module.exports = { audit };
+module.exports = { audit, validateDoc, cleanText };
