@@ -20,9 +20,13 @@ runs:
         node-version: "20"
     - name: Run Tapis audit
       shell: bash
+      env:
+        TAPIS_ACTION_PATH: ${{ github.action_path }}
+        TAPIS_TOOLS: ${{ inputs.tools }}
+        TAPIS_BASELINE: ${{ inputs.baseline }}
       run: |
-        if [ -n "${{ inputs.baseline }}" ]; then
-          node "${{ github.action_path }}/bin/tapis.js" "${{ inputs.tools }}" --baseline "${{ inputs.baseline }}"
+        if [ -n "$TAPIS_BASELINE" ]; then
+          node "$TAPIS_ACTION_PATH/bin/tapis.js" "$TAPIS_TOOLS" --baseline "$TAPIS_BASELINE"
         else
-          node "${{ github.action_path }}/bin/tapis.js" "${{ inputs.tools }}"
+          node "$TAPIS_ACTION_PATH/bin/tapis.js" "$TAPIS_TOOLS"
         fi
