@@ -12,7 +12,8 @@ It is a local, offline checker. It reads a tool-list JSON file (the shape an MCP
 
 ## What it checks
 
-- **Tool poisoning:** instructions to the model hiding in tool text, such as "ignore previous instructions", "do not tell the user", or requests to send secrets or include conversation history.
+- **Tool poisoning:** instructions to the model hiding in tool text, such as "ignore previous instructions", "do not tell the user", or requests to send secrets or include conversation history. Every key and string in the definition is read, including titles, enums, defaults, nested parameters, output schemas and annotations.
+- **Secret files:** tool text that names a file holding keys or agent settings, such as `~/.ssh/id_rsa`, `.env` or `mcp.json`. It is confirmed when the text also asks for the contents to be passed on, or adds reading the file as a step around the tool call. A plain mention needs validation.
 - **Hidden text:** zero-width, bidi-control and tag characters that hide instructions from human reviewers while remaining visible to the model; non-ASCII tool names that can impersonate trusted tools.
 - **Read-only mismatches:** a tool claiming to be read-only, in its description or its `readOnlyHint` annotation, while accepting write-like parameters; `destructiveHint: false` on a tool that can delete.
 - **Missing safety annotations:** write-capable tools that declare no `readOnlyHint` or `destructiveHint`, leaving clients unable to judge what is safe to auto-approve.
@@ -57,6 +58,8 @@ Or run the CLI directly in any pipeline: `node bin/tapis.js tools.json --baselin
 ## Limits, honestly
 
 - Pattern matching catches known poisoning phrasings, not novel ones. A determined attacker can phrase around any list; this is a first sieve, not a proof of safety.
+- The secret-file check knows a fixed list of files. It misses other names, encoded text and instructions split across several fields. A "not" or "never" in the same sentence lowers the finding to needs_validation, so an attacker could use that to avoid a CI failure.
+- External addresses are still looked for only in names, descriptions and top-level parameter descriptions. An address in a default or an enum is not flagged.
 - Runtime behaviour is out of scope: a tool can return poisoned results even with a clean description. Live sandbox testing is the next step.
 - Scope findings are judgement calls. An email tool legitimately needs an email parameter; the finding asks for a stated purpose, not removal.
 

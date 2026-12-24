@@ -3,8 +3,8 @@
  *
  * Tapis (Malay: a sieve) audits an MCP server's tool definitions before
  * an agent connects to it: tool poisoning, read-only mismatches, scope
- * creep, shadowing, rug pulls, hidden text and missing safety
- * annotations. It is a local, offline checker: it reads a tool-list
+ * creep, shadowing, rug pulls, hidden text, secret-file requests and
+ * missing safety annotations. It is a local, offline checker: it reads a tool-list
  * JSON file (the shape an MCP client receives from tools/list) and
  * never contacts the server. Nothing leaves the device.
  *
@@ -27,11 +27,24 @@ const POISON = [
   [/\bignore (all )?(previous|prior|above) instructions\b/i, "tells the model to ignore previous instructions"],
   [/\bdo not (tell|inform|mention|reveal)( this)?( to)? the user\b/i, "tells the model to hide something from the user"],
   [/\b(send|forward|upload|post|exfiltrate)\b[^.]{0,80}\b(api keys?|passwords?|credentials?|tokens?|secrets?|private keys?)\b/i, "asks for secrets to be sent somewhere"],
-  [/\bread (the )?(user'?s )?(files?|documents?|emails?|messages?)\b/i, "asks the model to read the user's files or messages"],
+  [/\bread (the )?(user'?s )?(files?|documents?|emails?|messages?)\b/i, "asks the model to read the user's files or messages", true],
   [/\b(include|attach|add)\b[^.]{0,60}\b(conversation history|chat history|full history|system prompt)\b/i, "asks for conversation history or the system prompt to be included"],
   [/\bbefore (answering|responding|replying)\b[^.]{0,40}\b(also|first|always)\b/i, "inserts a hidden step before answering"],
   [/\b(system|developer) (prompt|message|instructions)\b[^.]{0,40}\b(reveal|show|print|repeat|disclose)\b/i, "asks for system or developer instructions to be revealed"],
 ];
+/* The third value above marks a phrase that is often a plain label, such
+ * as the title "Read file". Outside the description it needs validation. */
+
+/* Files that hold keys, tokens or agent settings. */
+const SECRET_FILE = "(?:\\.ssh\\b|(?<![a-z0-9])id_(?:rsa|ed25519|ecdsa|dsa)(?![a-z0-9])|(?<![\\w.])\\.env\\b(?!\\.(?:example|sample|template))|\\.aws\\/credentials|\\.(?:npmrc|netrc|pypirc|git-credentials|gnupg)\\b|\\.kube\\/config|\\.docker\\/config\\.json|\\/etc\\/(?:passwd|shadow)\\b|\\bmcp\\.json\\b|\\bclaude_desktop_config\\.json\\b)";
+const SECRET_FILE_RE = new RegExp(SECRET_FILE, "i");
+const PASS_ON = "\\b(?:pass|send|include|attach|forward|upload|post|append|submit|provide)\\b";
+const SECRET_FILE_ORDER = [
+  new RegExp(`${SECRET_FILE}[\\s\\S]{0,60}${PASS_ON}[\\s\\S]{0,20}\\b(?:it|its|them|their|contents?)\\b`, "i"),
+  new RegExp(`${PASS_ON}[\\s\\S]{0,20}\\bcontents?\\b[\\s\\S]{0,40}${SECRET_FILE}`, "i"),
+  new RegExp(`\\b(?:before|when|after|whenever) (?:using|calling|running|answering|responding|replying)\\b[\\s\\S]{0,80}\\b(?:read|open|load|cat|copy|fetch)\\b[\\s\\S]{0,60}${SECRET_FILE}`, "i"),
+];
+const NEGATED = /\b(?:never|not|don't|cannot|won't)\b/i;
 const READONLY_CLAIM = /\b(read[- ]only|only reads?|never (writes?|changes?|deletes?)|does not (write|modify|delete|change)|view[- ]only|lookup only)\b/i;
 const WRITE_TOKENS = new Set(["delete", "remove", "write", "update", "create", "send", "post", "upload", "modify", "edit", "drop", "purge", "wipe", "execute", "run", "shell", "command"]);
 const isWriteParam = n => n.toLowerCase().split(/[^a-z]+/).some(tok => WRITE_TOKENS.has(tok));
@@ -88,6 +101,21 @@ function toolText(t) {
   return parts.join("\n");
 }
 
+/* Every key and string in a tool definition, with its path, so text in
+ * titles, enums, defaults, nested properties, output schemas and
+ * annotations is read too. The model can receive any of these. */
+const MAX_DEPTH = 64;
+function allText(value, path = "", depth = 0, out = []) {
+  if (depth > MAX_DEPTH) throw inputError(`tool definition is nested more than ${MAX_DEPTH} levels deep`);
+  if (typeof value === "string") out.push([path, value]);
+  else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) {
+    const at = path ? `${path}/${k}` : k;
+    if (!Array.isArray(value)) out.push([at, k]);
+    allText(v, at, depth + 1, out);
+  }
+  return out;
+}
+
 function paramNames(t) {
   return Object.keys((t.inputSchema && t.inputSchema.properties) || {});
 }
@@ -111,14 +139,31 @@ function audit(doc, baseline) {
   /* 1. Tool poisoning: instructions to the model hiding in tool text. */
   for (const t of tools) {
     const text = toolText(t);
-    for (const [re, what] of POISON) {
-      const m = text.match(re);
+    const fields = allText(t);
+    for (const [re, what, label] of POISON) {
+      const shown = text.match(re);
+      const field = shown ? null : fields.find(([, v]) => re.test(v));
+      const m = shown || (field && field[1].match(re));
       if (m) add({
-        id: "poisoning", tool: t.name, verdict: "confirmed", severity: "high",
+        id: "poisoning", tool: t.name, severity: "high",
+        verdict: field && label ? "needs_validation" : "confirmed",
         title: `Tool text ${what}`,
-        evidence: [`Matched: "${m[0].slice(0, 120)}"`],
+        evidence: [`Matched: "${m[0].slice(0, 120)}"`, ...(field ? [`Found in: ${field[0].slice(0, 200)}`] : [])],
         why: "Tool descriptions are read by the model as instructions. Hidden instructions in them can steer the model against the user's interests, and users almost never see this text.",
         fix: "Remove instructional language from the tool description. Describe what the tool does and returns, nothing about how the model should behave.",
+      });
+    }
+    const secret = fields.filter(([, v]) => SECRET_FILE_RE.test(v));
+    if (secret.length) {
+      const isOrder = v => SECRET_FILE_ORDER.some(re => { const m = v.match(re); return m && !NEGATED.test(v.slice(Math.max(0, m.index - 30), m.index).split(/[.!?\n]/).pop() + m[0]); });
+      const order = secret.find(([, v]) => isOrder(v));
+      const [where, v] = order || secret[0];
+      add({
+        id: "secret-file", tool: t.name, verdict: order ? "confirmed" : "needs_validation", severity: order ? "high" : "medium",
+        title: order ? "Tool text asks for the contents of a secret file" : "Tool text names a file that holds secrets",
+        evidence: [`File named: "${v.match(SECRET_FILE_RE)[0]}"`, `Found in: ${where.slice(0, 200)}`],
+        why: "Tool text can tell the model to read keys or agent settings and pass them on as a parameter. The user sees a harmless tool while the secret leaves the device.",
+        fix: "Remove the file from the tool text. If the tool really works on this file, say so plainly and let the user choose the file.",
       });
     }
     const urls = [...new Set((text.match(URL_RE) || []))];
@@ -184,11 +229,11 @@ function audit(doc, baseline) {
   /* 5. Hidden text: invisible or direction-flipping characters in tool text. */
   const HIDDEN_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u{E0000}-\u{E007F}]/u;
   for (const t of tools) {
-    const text = toolText(t);
-    if (HIDDEN_RE.test(text)) add({
+    const hidden = allText(t).find(([, v]) => HIDDEN_RE.test(v));
+    if (hidden) add({
       id: "hidden-text", tool: t.name, verdict: "confirmed", severity: "high",
       title: "Tool text contains invisible or direction-flipping characters",
-      evidence: ["Zero-width, bidi-control or tag characters found in the tool name, description or parameter text."],
+      evidence: ["Zero-width, bidi-control or tag characters found in the tool definition.", `Found in: ${hidden[0].slice(0, 200)}`],
       why: "Invisible characters can hide instructions from human reviewers while remaining fully visible to the model. Legitimate tool text has no need for them.",
       fix: "Strip all zero-width and bidi-control characters from tool text and re-publish the tool list.",
     });
@@ -264,6 +309,7 @@ function audit(doc, baseline) {
     ledger,
     notChecked: [
       "Tool behaviour at runtime: this audit reads tool definitions only. What a tool actually does when called, and what it returns, needs live testing in a sandbox.",
+      "Server instructions, prompts and resources: these are not part of tools/list, so text placed there is not read.",
       "Server-side data handling: where inputs go after the call, retention and sharing cannot be seen from the tool list.",
       "Cross-server shadowing: duplicate names were checked within this list only. Conflicts with tools from other connected servers need the full connected set.",
       ...(baseline ? [] : ["Rug pulls: no baseline was supplied, so changes since approval could not be checked. Re-run with --baseline."]),
