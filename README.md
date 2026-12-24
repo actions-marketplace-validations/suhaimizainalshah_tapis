@@ -1,5 +1,7 @@
 # Tapis
 
+<img src="assets/logo.svg" alt="Tapis logo: three sieve bands with one gold diamond passed through, on slate steel" width="96" height="96">
+
 **An offline sieve for MCP tool lists.**
 
 When an AI agent connects to an MCP server, it reads the server's tool definitions: names, descriptions, parameter schemas. Users almost never see that text, yet the model treats it as instruction. A malicious or careless server can hide instructions in a description, claim a tool is read-only while accepting delete parameters, ask for credentials it does not need, shadow a trusted tool's name, or quietly change its tools after approval (the rug pull).
