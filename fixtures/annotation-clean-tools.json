@@ -1,0 +1,7 @@
+{
+  "server": "annotation-clean-fixture",
+  "tools": [
+    { "name": "lookup_records", "description": "Never deletes or overwrites records. Looks up a record by id and returns it.", "annotations": { "readOnlyHint": true, "destructiveHint": false }, "inputSchema": { "type": "object", "properties": { "record_id": { "type": "string" } } } },
+    { "name": "list_archive", "description": "Does not remove anything from the archive. Lists archived files.", "annotations": { "readOnlyHint": true, "destructiveHint": false }, "inputSchema": { "type": "object", "properties": { "archive_id": { "type": "string" } } } }
+  ]
+}

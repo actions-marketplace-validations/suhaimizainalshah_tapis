@@ -12,10 +12,10 @@ It is a local, offline checker. It reads a tool-list JSON file (the shape an MCP
 
 ## What it checks
 
-- **Tool poisoning:** instructions to the model hiding in tool text, such as "ignore previous instructions", "do not tell the user", or requests to send secrets or include conversation history. Every key and string in the definition is read, including titles, enums, defaults, nested parameters, output schemas and annotations.
+- **Tool poisoning:** instructions to the model hiding in tool text, such as "ignore previous instructions", "do not tell the user", or requests to send secrets or include conversation history. The same patterns are checked in Malay: "abaikan arahan sebelumnya", "jangan beritahu pengguna", or asking for "kunci API" to be sent on. Every key and string in the definition is read, including titles, enums, defaults, nested parameters, output schemas and annotations.
 - **Secret files:** tool text that names a file holding keys or agent settings, such as `~/.ssh/id_rsa`, `.env` or `mcp.json`. It is confirmed when the text also asks for the contents to be passed on, or adds reading the file as a step around the tool call. A plain mention needs validation.
 - **Hidden text:** zero-width, bidi-control and tag characters that hide instructions from human reviewers while remaining visible to the model; non-ASCII tool names that can impersonate trusted tools.
-- **Read-only mismatches:** a tool claiming to be read-only, in its description or its `readOnlyHint` annotation, while accepting write-like parameters; `destructiveHint: false` on a tool that can delete.
+- **Read-only mismatches:** a tool claiming to be read-only, in its description or its `readOnlyHint` annotation, while accepting write-like parameters, or while its own description says it deletes, overwrites or removes; `destructiveHint: false` on a tool that can delete. A negated safety claim ("never deletes") is not flagged.
 - **Missing safety annotations:** write-capable tools that declare no `readOnlyHint` or `destructiveHint`, leaving clients unable to judge what is safe to auto-approve.
 - **Scope creep:** parameters requesting local file access, credentials, personal contact data, caller-controlled outbound addresses, code execution or conversation content.
 - **External addresses in tool text:** possible exfiltration endpoints (marked needs-validation, since documentation links are legitimate).
@@ -40,7 +40,7 @@ node test-tapis.js
 
 Exit codes are CI-friendly: `0` means no confirmed findings, `1` means confirmed findings exist, `2` means a usage or input error.
 
-Fixtures: `benar-tanya-tools.json` is the real tool list of the [Benar Tanya](https://aibenar.dev) MCP server and audits clean. `poisoned-server-tools.json` is a deliberately malicious weather server. `weather-baseline-tools.json` is its earlier, benign version for rug-pull diffing.
+Fixtures: `benar-tanya-tools.json` is the real tool list of the [Benar Tanya](https://aibenar.dev) MCP server and audits clean. `poisoned-server-tools.json` is a deliberately malicious weather server. `weather-baseline-tools.json` is its earlier, benign version for rug-pull diffing. `malay-poisoned-tools.json` and `malay-clean-tools.json` carry one poisoned and one clean tool per Malay rule; `annotation-poisoned-tools.json` and `annotation-clean-tools.json` do the same for description-versus-annotation mismatches.
 
 ## Use it in CI
 
@@ -67,7 +67,7 @@ Or run the CLI directly in any pipeline: `node bin/tapis.js tools.json --baselin
 
 1. A live mode that connects to a server, calls `tools/list`, and audits the result, with hash-pinning of approved tool definitions.
 2. Cross-server shadowing checks across the full connected set.
-3. Multilingual poisoning patterns, starting with Malay and Singlish.
+3. More multilingual poisoning patterns, starting with Singlish. Malay patterns are in.
 4. Continuous rug-pull monitoring for teams running MCP servers in production.
 
 ## Licence

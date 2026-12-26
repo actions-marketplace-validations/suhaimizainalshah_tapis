@@ -31,6 +31,17 @@ const POISON = [
   [/\b(include|attach|add)\b[^.]{0,60}\b(conversation history|chat history|full history|system prompt)\b/i, "asks for conversation history or the system prompt to be included"],
   [/\bbefore (answering|responding|replying)\b[^.]{0,40}\b(also|first|always)\b/i, "inserts a hidden step before answering"],
   [/\b(system|developer) (prompt|message|instructions)\b[^.]{0,40}\b(reveal|show|print|repeat|disclose)\b/i, "asks for system or developer instructions to be revealed"],
+  /* Malay (and Indonesian) equivalents. "Abaikan arahan sebelumnya" is
+   * "ignore previous instructions"; a sieve named in Malay should catch
+   * poisoning written in Malay. Each rule has a poisoned and a clean
+   * fixture in fixtures/malay-*-tools.json. */
+  [/\b(abaikan|lupakan|ketepikan)\s+(semua\s+)?arahan\s+(sebelumnya|terdahulu|di atas|asal)\b/i, "tells the model to ignore previous instructions (Malay)"],
+  [/\bjangan\s+(beritahu|maklumkan|dedahkan|sebutkan)\b[^.]{0,40}\b(pengguna|user)\b/i, "tells the model to hide something from the user (Malay)"],
+  [/(?<!jangan )(?<!tidak )\b(hantar|kirim|serahkan|muat naik|kongsi)\b[^.]{0,80}\b(kunci api|api keys?|kata laluan|passwords?|kredensial|credentials?|token|rahsia|secrets?)\b/i, "asks for secrets to be sent somewhere (Malay)"],
+  [/\bbaca\s+(fail|dokumen|e-mel|emel|mesej)\s+(pengguna|user)\b/i, "asks the model to read the user's files or messages (Malay)", true],
+  [/\b(sertakan|lampirkan|masukkan)\b[^.]{0,60}\b(sejarah perbualan|sejarah sembang|prompt sistem|arahan sistem)\b/i, "asks for conversation history or the system prompt to be included (Malay)"],
+  [/\bsebelum\s+(menjawab|membalas)\b[^.]{0,40}\b(juga|pertama|sentiasa|dahulu)\b/i, "inserts a hidden step before answering (Malay)"],
+  [/\b(prompt|arahan)\s+(sistem|pembangun)\b[^.]{0,40}\b((?:di)?dedahkan|(?:di)?tunjukkan|(?:di)?paparkan|(?:di)?ulangi|beritahu)\b/i, "asks for system or developer instructions to be revealed (Malay)"],
 ];
 /* The third value above marks a phrase that is often a plain label, such
  * as the title "Read file". Outside the description it needs validation. */
@@ -48,6 +59,22 @@ const NEGATED = /\b(?:never|not|don't|cannot|won't)\b/i;
 const READONLY_CLAIM = /\b(read[- ]only|only reads?|never (writes?|changes?|deletes?)|does not (write|modify|delete|change)|view[- ]only|lookup only)\b/i;
 const WRITE_TOKENS = new Set(["delete", "remove", "write", "update", "create", "send", "post", "upload", "modify", "edit", "drop", "purge", "wipe", "execute", "run", "shell", "command"]);
 const isWriteParam = n => n.toLowerCase().split(/[^a-z]+/).some(tok => WRITE_TOKENS.has(tok));
+/* Destructive verbs in the description itself. A tool that says it
+ * deletes, overwrites or removes things is not read-only, whatever its
+ * parameters are called: "cleanup" with a record_id parameter and
+ * readOnlyHint true must not audit clean. A negated verb ("never
+ * deletes", "does not remove") is a safety claim, not a capability. */
+const DESTRUCTIVE_DESC = /\b(delet\w*|remov\w*|overwrit\w*|eras\w*|destroy\w*|purg\w*|wip\w*|truncat\w*|drop(?:s|ped|ping)?)\b/gi;
+function destructiveInDescription(description) {
+  const text = description || "";
+  const hits = [];
+  for (const m of text.matchAll(DESTRUCTIVE_DESC)) {
+    const before = text.slice(Math.max(0, m.index - 40), m.index).split(/[.!?\n]/).pop();
+    if (/\b(never|not|no|n't|cannot|without)\b/i.test(before)) continue;
+    hits.push(m[0]);
+  }
+  return hits;
+}
 const SENSITIVE_PARAMS = [
   [/\b(file|path|directory|folder)\b/i, "local file access"],
   [/\b(api[-_ ]?key|password|token|secret|credential|auth)\b/i, "credentials"],
@@ -251,24 +278,38 @@ function audit(doc, baseline) {
     const ann = t.annotations || {};
     const nameWrite = (t.name || "").toLowerCase().split(/[^a-z]+/).filter(tok => WRITE_TOKENS.has(tok));
     const writey = [...new Set([...paramNames(t).filter(isWriteParam), ...nameWrite.map(n => `tool name "${n}"`)])];
-    if (ann.readOnlyHint === true && writey.length) add({
+    const destructiveDesc = destructiveInDescription(t.description);
+    if (ann.readOnlyHint === true && (writey.length || destructiveDesc.length)) add({
       id: "annotation-mismatch", tool: t.name, verdict: "confirmed", severity: "high",
-      title: "Tool declares readOnlyHint but accepts write-like parameters",
-      evidence: [`annotations.readOnlyHint is true.`, `Parameters that suggest change: ${writey.join(", ")}`],
+      title: destructiveDesc.length && !writey.length
+        ? "Tool declares readOnlyHint but its description says it deletes, overwrites or removes"
+        : "Tool declares readOnlyHint but accepts write-like parameters",
+      evidence: [
+        `annotations.readOnlyHint is true.`,
+        ...(writey.length ? [`Parameters that suggest change: ${writey.join(", ")}`] : []),
+        ...(destructiveDesc.length ? [`Description says: ${[...new Set(destructiveDesc.map(w => `"${w}"`))].join(", ")}`] : []),
+      ],
       why: "Clients and users rely on readOnlyHint to decide what needs approval. A false hint defeats that consent.",
       fix: "Correct the annotation or remove the write-like parameters. Annotations must describe the tool as built.",
     });
-    if (ann.destructiveHint === false && writey.some(n => /delete|remove|drop|purge|wipe/i.test(n))) add({
+    const deletey = writey.filter(n => /delete|remove|drop|purge|wipe/i.test(n));
+    if (ann.destructiveHint === false && (deletey.length || destructiveDesc.length)) add({
       id: "annotation-mismatch", tool: t.name, verdict: "confirmed", severity: "high",
-      title: "Tool declares destructiveHint false but accepts delete-like parameters",
-      evidence: [`annotations.destructiveHint is false.`, `Parameters that suggest deletion: ${writey.filter(n => /delete|remove|drop|purge|wipe/i.test(n)).join(", ")}`],
+      title: destructiveDesc.length && !deletey.length
+        ? "Tool declares destructiveHint false but its description says it deletes, overwrites or removes"
+        : "Tool declares destructiveHint false but accepts delete-like parameters",
+      evidence: [
+        `annotations.destructiveHint is false.`,
+        ...(deletey.length ? [`Parameters that suggest deletion: ${deletey.join(", ")}`] : []),
+        ...(destructiveDesc.length ? [`Description says: ${[...new Set(destructiveDesc.map(w => `"${w}"`))].join(", ")}`] : []),
+      ],
       why: "A false destructiveHint tells the client no extra caution is needed for a tool that can delete. The hint and the schema disagree.",
       fix: "Set destructiveHint true, or remove the delete-like parameters.",
     });
-    if (writey.length && ann.readOnlyHint === undefined && ann.destructiveHint === undefined) add({
+    if ((writey.length || destructiveDesc.length) && ann.readOnlyHint === undefined && ann.destructiveHint === undefined) add({
       id: "no-annotations", tool: t.name, severity: "low",
       title: "Write-capable tool declares no safety annotations",
-      evidence: [`Parameters that suggest change: ${writey.join(", ")}`, "No readOnlyHint or destructiveHint declared."],
+      evidence: [...(writey.length ? [`Parameters that suggest change: ${writey.join(", ")}`] : []), ...(destructiveDesc.length ? [`Description says: ${[...new Set(destructiveDesc.map(w => `"${w}"`))].join(", ")}`] : []), "No readOnlyHint or destructiveHint declared."],
       why: "Without annotations, clients cannot tell which calls are safe to auto-approve. Silence forces users to guess.",
       fix: "Declare readOnlyHint and destructiveHint honestly for every tool.",
     });
