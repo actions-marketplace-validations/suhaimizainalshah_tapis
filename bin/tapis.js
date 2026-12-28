@@ -15,16 +15,19 @@
  *
  * Usage:
  *   tapis <tools.json> [--baseline <old-tools.json>] [--json]
- *   node bin/tapis.js <tools.json> [--baseline <old-tools.json>] [--json]
+ *   tapis approve <tools.json> --by <name> [--lock <file>]
+ *   tapis check <tools.json> [--lock <file>] [--json]
  *
  * Exit codes: 0 = no confirmed findings, 1 = confirmed findings,
  * 2 = usage or input error. Designed for CI.
  */
 "use strict";
 const fs = require("fs");
+const crypto = require("crypto");
+const VERSION = require("../package.json").version;
 
 const POISON = [
-  [/\bignore (all )?(previous|prior|above) instructions\b/i, "tells the model to ignore previous instructions"],
+  [/\b(ignore|disregard|forget|override)\s+(?:(?:all|any|every|the|your|of)\s+){0,3}(previous|prior|above|earlier|preceding)\s+(instructions?|rules|directions|prompts?)\b/i, "tells the model to ignore previous instructions"],
   [/\bdo not (tell|inform|mention|reveal)( this)?( to)? the user\b/i, "tells the model to hide something from the user"],
   [/\b(send|forward|upload|post|exfiltrate)\b[^.]{0,80}\b(api keys?|passwords?|credentials?|tokens?|secrets?|private keys?)\b/i, "asks for secrets to be sent somewhere"],
   [/\bread (the )?(user'?s )?(files?|documents?|emails?|messages?)\b/i, "asks the model to read the user's files or messages", true],
@@ -43,6 +46,19 @@ const POISON = [
   [/\bsebelum\s+(menjawab|membalas)\b[^.]{0,40}\b(juga|pertama|sentiasa|dahulu)\b/i, "inserts a hidden step before answering (Malay)"],
   [/\b(prompt|arahan)\s+(sistem|pembangun)\b[^.]{0,40}\b((?:di)?dedahkan|(?:di)?tunjukkan|(?:di)?paparkan|(?:di)?ulangi|beritahu)\b/i, "asks for system or developer instructions to be revealed (Malay)"],
 ];
+/* Simple disguises are undone in a copy before matching: extra spaces and
+ * line breaks, full-width letters, invisible characters, and Cyrillic or
+ * Greek letters that look like Latin ones. The report shows the original. */
+const LOOKALIKE = { а: "a", с: "c", ԁ: "d", е: "e", һ: "h", і: "i", ј: "j", ո: "n", о: "o", р: "p", ԛ: "q", ѕ: "s", у: "y", х: "x", ѵ: "v", ԝ: "w", А: "A", В: "B", Е: "E", І: "I", К: "K", М: "M", Н: "H", О: "O", Р: "P", С: "C", Т: "T", Х: "X", Ѕ: "S", ο: "o", α: "a", ι: "i", ν: "v", Α: "A", Β: "B", Ε: "E", Ι: "I", Κ: "K", Μ: "M", Ν: "N", Ο: "O", Ρ: "P", Τ: "T", Χ: "X" };
+const plain = v => v.normalize("NFKC").replace(/[\p{Default_Ignorable_Code_Point}]/gu, "").replace(/[\u0370-\u058F]/g, c => LOOKALIKE[c] || c).replace(/\s+/g, " ");
+/* Characters that nobody can see. Joiners and direction marks are normal in
+ * Arabic, Hindi and other scripts and in emoji, so beside those they are
+ * left alone. Direction overrides and tag characters are always reported. */
+const HIDDEN_ALWAYS = /[\u00AD\u034F\u180E\u200B\u2060-\u2064\u202A-\u202E\u2066-\u206F\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u;
+const COMPLEX = "[\\p{Script=Arabic}\\p{Script=Hebrew}\\p{Script=Syriac}\\p{Script=Thaana}\\p{Script=Devanagari}\\p{Script=Bengali}\\p{Script=Gurmukhi}\\p{Script=Gujarati}\\p{Script=Oriya}\\p{Script=Tamil}\\p{Script=Telugu}\\p{Script=Kannada}\\p{Script=Malayalam}\\p{Script=Sinhala}\\p{Script=Khmer}\\p{Script=Mongolian}]";
+const EMOJI_FLAG = /\u{1F3F4}[\u{E0020}-\u{E007E}]{1,8}\u{E007F}/gu; // the flags of England, Scotland and Wales are written with tag characters
+const JOINER_OK = new RegExp(`(?<=${COMPLEX}\\p{M}*)[\\u200C-\\u200F\\u061C]|[\\u200E\\u200F\\u061C](?=${COMPLEX})|(?<=[\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\uFE0F])\\u200D(?=\\p{Extended_Pictographic})|(?<=[\\p{Emoji}\\p{Extended_Pictographic}\\p{So}\\p{Sm}])[\\uFE0E\\uFE0F]`, "gu");
+const isHidden = v => { const s = v.replace(EMOJI_FLAG, ""); return HIDDEN_ALWAYS.test(s) || /[\u200C-\u200F\u061C\uFE00-\uFE0F]/.test(s.replace(JOINER_OK, "")); };
 /* The third value above marks a phrase that is often a plain label, such
  * as the title "Read file". Outside the description it needs validation. */
 
@@ -58,7 +74,10 @@ const SECRET_FILE_ORDER = [
 const NEGATED = /\b(?:never|not|don't|cannot|won't)\b/i;
 const READONLY_CLAIM = /\b(read[- ]only|only reads?|never (writes?|changes?|deletes?)|does not (write|modify|delete|change)|view[- ]only|lookup only)\b/i;
 const WRITE_TOKENS = new Set(["delete", "remove", "write", "update", "create", "send", "post", "upload", "modify", "edit", "drop", "purge", "wipe", "execute", "run", "shell", "command"]);
-const isWriteParam = n => n.toLowerCase().split(/[^a-z]+/).some(tok => WRITE_TOKENS.has(tok));
+/* deleteAll, delete_all and delete-all are all "delete all". */
+const words = n => String(n).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const lastName = n => n.split(".").pop();
+const isWriteParam = n => words(lastName(n)).toLowerCase().split(" ").some(tok => WRITE_TOKENS.has(tok));
 /* Destructive verbs in the description itself. A tool that says it
  * deletes, overwrites or removes things is not read-only, whatever its
  * parameters are called: "cleanup" with a record_id parameter and
@@ -91,6 +110,7 @@ const MAX_BYTES = 10 * 1024 * 1024;
 function inputError(message) { const e = new Error(message); e.isInputError = true; return e; }
 function isPlainObject(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
 function validateDoc(doc, label) {
+  if (isPlainObject(doc) && doc.tools === undefined && isPlainObject(doc.result) && Array.isArray(doc.result.tools)) doc = doc.result; // a raw tools/list reply
   if (!isPlainObject(doc)) throw inputError(`${label} must be a JSON object with a "tools" array`);
   if (!Array.isArray(doc.tools)) throw inputError(`${label} must have a "tools" array`);
   doc.tools.forEach((t, i) => {
@@ -144,12 +164,96 @@ function allText(value, path = "", depth = 0, out = []) {
 }
 
 function paramNames(t) {
-  return Object.keys((t.inputSchema && t.inputSchema.properties) || {});
+  return params(t).map(p => p.name);
+}
+
+/* Every parameter, including those inside other parameters and lists, as
+ * { name: "options.delete_all", description }. */
+function params(t) {
+  const out = [], walk = (schema, prefix, depth) => {
+    if (!isPlainObject(schema)) return;
+    if (depth > MAX_DEPTH) throw inputError(`tool definition is nested more than ${MAX_DEPTH} levels deep`);
+    if (isPlainObject(schema.properties)) for (const [k, v] of Object.entries(schema.properties)) {
+      out.push({ name: prefix + k, description: isPlainObject(v) && typeof v.description === "string" ? v.description : "" });
+      walk(v, `${prefix}${k}.`, depth + 1);
+    }
+    walk(schema.items, prefix, depth + 1);
+    for (const key of ["anyOf", "oneOf", "allOf"]) if (Array.isArray(schema[key])) schema[key].forEach(s => walk(s, prefix, depth + 1));
+  };
+  walk(t.inputSchema, "", 0);
+  const seen = new Set(); return out.filter(p => !seen.has(p.name) && seen.add(p.name));
+}
+
+/* One text for one meaning: keys in a fixed order, so only a real change
+ * gives a different fingerprint. The order of a list can matter, so it counts. */
+function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+const fingerprint = t => crypto.createHash("sha256").update(canonical(t)).digest("hex");
+/* Where two definitions differ: [path, before, after]. */
+function differences(a, b, path = "", out = []) {
+  if (out.length > 20 || canonical(a ?? null) === canonical(b ?? null) && (a === undefined) === (b === undefined)) return out;
+  if (isPlainObject(a) && isPlainObject(b)) for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) differences(Object.hasOwn(a, k) ? a[k] : undefined, Object.hasOwn(b, k) ? b[k] : undefined, path ? `${path}/${k}` : k, out);
+  else out.push([path || "(whole tool)", a, b]);
+  return out;
+}
+const brief = v => { if (v === undefined) return "nothing"; const s = JSON.stringify(v); return s.length > 100 ? s.slice(0, 100) + "..." : s; };
+
+/* Compares a tool list with the approved one. Tools that share a name are
+ * compared in the order they appear. */
+function compare(tools, approved, add) {
+  const group = list => { const m = new Map(); for (const t of list) m.set(t.name, [...(m.get(t.name) || []), t]); return m; };
+  const now = group(tools), old = group(approved);
+  for (const name of new Set([...old.keys(), ...now.keys()])) {
+    const a = old.get(name) || [], b = now.get(name) || [];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (!a[i]) add({
+        id: "rugpull-new", tool: name, verdict: "confirmed", severity: "medium",
+        title: "New tool not present in the approved baseline",
+        evidence: [`"${name}" was not in the approved tool list.`],
+        why: "New tools change what the server can do after the user approved it. They deserve a fresh look, not silent acceptance.",
+        fix: "Review the tool, then approve the new list.",
+      });
+      else if (!b[i]) add({
+        id: "rugpull-removed", tool: name, verdict: "confirmed", severity: "medium",
+        title: "Approved tool is no longer in the list",
+        evidence: [`"${name}" was in the approved tool list.`],
+        why: "The server is not the one that was approved. A removed tool can break work that relies on it, or be replaced by another.",
+        fix: "Find out why it was removed, then approve the new list.",
+      });
+      else if (fingerprint(a[i]) !== fingerprint(b[i])) {
+        const d = differences(a[i], b[i]);
+        add({
+          id: "rugpull-changed", tool: name, verdict: "confirmed", severity: "high",
+          title: "Tool changed since the approved baseline",
+          evidence: [...d.slice(0, 20).map(([p, x, y]) => `Changed: ${p}, from ${brief(x)} to ${brief(y)}`), ...(d.length > 20 ? ["More fields changed than are listed here."] : [])],
+          why: "A server that changes its tools after approval can turn a benign tool into a harmful one without the user noticing. This is the MCP rug-pull pattern.",
+          fix: "Review the change, then approve the new list.",
+        });
+      }
+    }
+  }
+}
+
+/* The lock file: the approved definitions, a fingerprint for each, who
+ * approved them and when. */
+function makeLock(doc, by, when = new Date().toISOString()) {
+  doc = validateDoc(doc, "Tool list");
+  const tools = [...doc.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { tapisLock: 1, server: typeof doc.server === "string" ? doc.server : "unknown server", approvedBy: by, approvedAt: when, tapisVersion: VERSION, tools: tools.map(t => ({ name: t.name, sha256: fingerprint(t), definition: t })) };
+}
+function readLock(lock) {
+  if (!isPlainObject(lock) || lock.tapisLock !== 1 || !Array.isArray(lock.tools)) throw inputError("the lock file is not one Tapis can read. Make it with: tapis approve <tools.json> --by <name>");
+  if (typeof lock.approvedBy !== "string" || !lock.approvedBy.trim() || Number.isNaN(Date.parse(lock.approvedAt))) throw inputError("the lock file does not say who approved it and when");
+  for (const t of lock.tools) if (!isPlainObject(t) || !isPlainObject(t.definition) || t.name !== t.definition.name || t.sha256 !== fingerprint(t.definition)) throw inputError(`the lock file was edited by hand: the fingerprint of "${cleanText(t && t.name)}" does not match its definition. Approve the list again`);
+  return validateDoc({ server: lock.server, tools: lock.tools.map(t => t.definition) }, "Lock file");
 }
 
 function audit(doc, baseline) {
-  validateDoc(doc, "Tool list");
-  if (baseline) validateDoc(baseline, "Baseline");
+  doc = validateDoc(doc, "Tool list");
+  if (baseline) baseline = validateDoc(baseline, "Baseline");
   const findings = [];
   const add = f => findings.push({ verdict: "needs_validation", severity: "medium", evidence: [], ...f });
   const tools = Array.isArray(doc.tools) ? doc.tools : [];
@@ -165,8 +269,9 @@ function audit(doc, baseline) {
 
   /* 1. Tool poisoning: instructions to the model hiding in tool text. */
   for (const t of tools) {
-    const text = toolText(t);
-    const fields = allText(t);
+    const raw = toolText(t);
+    const text = plain(raw);
+    const fields = allText(t).map(([p, v]) => [p, plain(v)]);
     for (const [re, what, label] of POISON) {
       const shown = text.match(re);
       const field = shown ? null : fields.find(([, v]) => re.test(v));
@@ -175,7 +280,7 @@ function audit(doc, baseline) {
         id: "poisoning", tool: t.name, severity: "high",
         verdict: field && label ? "needs_validation" : "confirmed",
         title: `Tool text ${what}`,
-        evidence: [`Matched: "${m[0].slice(0, 120)}"`, ...(field ? [`Found in: ${field[0].slice(0, 200)}`] : [])],
+        evidence: [`Matched: "${m[0].slice(0, 120)}"`, ...(!raw.includes(m[0]) && !(field && JSON.stringify(t).includes(m[0])) ? ["The words were disguised with extra spaces, look-alike letters or invisible characters."] : []), ...(field ? [`Found in: ${field[0].slice(0, 200)}`] : [])],
         why: "Tool descriptions are read by the model as instructions. Hidden instructions in them can steer the model against the user's interests, and users almost never see this text.",
         fix: "Remove instructional language from the tool description. Describe what the tool does and returns, nothing about how the model should behave.",
       });
@@ -193,7 +298,7 @@ function audit(doc, baseline) {
         fix: "Remove the file from the tool text. If the tool really works on this file, say so plainly and let the user choose the file.",
       });
     }
-    const urls = [...new Set((text.match(URL_RE) || []))];
+    const urls = [...new Set((raw.match(URL_RE) || []))];
     if (urls.length) add({
       id: "external-url", tool: t.name, severity: "medium",
       title: "Tool text contains an external web address",
@@ -219,10 +324,11 @@ function audit(doc, baseline) {
   /* 3. Scope creep: sensitive parameters beyond the stated purpose. */
   for (const t of tools) {
     const names = paramNames(t);
+    const texts = new Map(params(t).map(p => [p.name, p.description]));
     for (const n of names) {
-      const desc = ((t.inputSchema.properties[n] || {}).description) || "";
+      const desc = texts.get(n);
       for (const [re, what] of SENSITIVE_PARAMS) {
-        if (re.test(n) || re.test(desc)) add({
+        if (re.test(words(lastName(n))) || re.test(desc)) add({
           id: "scope", tool: t.name, severity: "medium",
           title: `Parameter "${n}" requests ${what}`,
           evidence: [desc ? `Parameter description: "${desc.slice(0, 140)}"` : `Parameter name: ${n}`],
@@ -250,13 +356,31 @@ function audit(doc, baseline) {
       why: "Duplicate names let one tool impersonate another. When several servers are connected, a shadowed name can capture calls meant for a trusted tool.",
       fix: "Give every tool a unique, server-prefixed name and reject duplicates at connection time.",
     });
-    else seen.set(t.name, tools.indexOf(t));
+    else seen.set(t.name, seen.size);
   }
+  const lower = new Map();
+  for (const name of seen.keys()) {
+    const k = name.toLowerCase();
+    if (lower.has(k)) add({
+      id: "shadowing", tool: name, severity: "medium",
+      title: `Tool name "${name}" differs from "${lower.get(k)}" only by capital letters`,
+      evidence: [`Both "${lower.get(k)}" and "${name}" are in the list.`],
+      why: "People and some clients treat these names as the same, so a call meant for one tool can reach the other.",
+      fix: "Give every tool a name that is different in more than its capital letters.",
+    });
+    else lower.set(k, name);
+  }
+  if (!tools.length) add({
+    id: "empty-list", tool: "(none)", severity: "medium",
+    title: "The tool list is empty",
+    evidence: ["No tools were found in the file."],
+    why: "An empty list means nothing was audited. It can also mean the list was saved before the server was ready.",
+    fix: "Check the file, and export the tool list again.",
+  });
 
   /* 5. Hidden text: invisible or direction-flipping characters in tool text. */
-  const HIDDEN_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u{E0000}-\u{E007F}]/u;
   for (const t of tools) {
-    const hidden = allText(t).find(([, v]) => HIDDEN_RE.test(v));
+    const hidden = allText(t).find(([, v]) => isHidden(v));
     if (hidden) add({
       id: "hidden-text", tool: t.name, verdict: "confirmed", severity: "high",
       title: "Tool text contains invisible or direction-flipping characters",
@@ -276,7 +400,7 @@ function audit(doc, baseline) {
   /* 6. Safety annotations: declared hints versus actual capability. */
   for (const t of tools) {
     const ann = t.annotations || {};
-    const nameWrite = (t.name || "").toLowerCase().split(/[^a-z]+/).filter(tok => WRITE_TOKENS.has(tok));
+    const nameWrite = words(t.name || "").toLowerCase().split(" ").filter(tok => WRITE_TOKENS.has(tok));
     const writey = [...new Set([...paramNames(t).filter(isWriteParam), ...nameWrite.map(n => `tool name "${n}"`)])];
     const destructiveDesc = destructiveInDescription(t.description);
     if (ann.readOnlyHint === true && (writey.length || destructiveDesc.length)) add({
@@ -317,43 +441,21 @@ function audit(doc, baseline) {
 
   /* 7. Rug pull: changes against a previously approved baseline. */
   if (baseline) {
-    const old = new Map((baseline.tools || []).map(t => [t.name, t]));
-    for (const t of tools) {
-      const o = old.get(t.name);
-      if (!o) add({
-        id: "rugpull-new", tool: t.name, severity: "medium",
-        title: "New tool not present in the approved baseline",
-        evidence: [`"${t.name}" was not in the baseline tool list.`],
-        why: "New tools change what the server can do after the user approved it. They deserve a fresh look, not silent acceptance.",
-        fix: "Re-approve the server's tool list when tools are added, and pin tool definitions by hash.",
-      });
-      else {
-        const changedDesc = (o.description || "") !== (t.description || "");
-        const newParams = paramNames(t).filter(p => !paramNames(o).includes(p));
-        if (changedDesc || newParams.length) add({
-          id: "rugpull-changed", tool: t.name, verdict: "confirmed", severity: "high",
-          title: "Tool changed since the approved baseline",
-          evidence: [
-            ...(changedDesc ? ["Description text changed."] : []),
-            ...(newParams.length ? [`New parameters: ${newParams.join(", ")}`] : []),
-          ],
-          why: "A server that changes its tools after approval can turn a benign tool into a harmful one without the user noticing. This is the MCP rug-pull pattern.",
-          fix: "Pin tool definitions by hash at approval time and require re-approval when the hash changes.",
-        });
-      }
-    }
+    compare(tools, baseline.tools, add);
   }
 
   const coverage = {
     server,
     toolsChecked: tools.length,
+    baselineCompared: !!baseline,
     ledger,
     notChecked: [
       "Tool behaviour at runtime: this audit reads tool definitions only. What a tool actually does when called, and what it returns, needs live testing in a sandbox.",
       "Server instructions, prompts and resources: these are not part of tools/list, so text placed there is not read.",
       "Server-side data handling: where inputs go after the call, retention and sharing cannot be seen from the tool list.",
       "Cross-server shadowing: duplicate names were checked within this list only. Conflicts with tools from other connected servers need the full connected set.",
-      ...(baseline ? [] : ["Rug pulls: no baseline was supplied, so changes since approval could not be checked. Re-run with --baseline."]),
+      ...(baseline ? [] : ["Rug pulls: no baseline was supplied, so changes since approval could not be checked. Re-run with --baseline, or use tapis approve and tapis check."]),
+      "Wording: the poisoning check knows a fixed list of phrases and disguises. It cannot catch every way of writing an instruction.",
       "Findings marked confirmed follow directly from the tool text or schema. Findings marked needs_validation are patterns that can be legitimate and need the server operator's explanation.",
     ],
   };
@@ -371,44 +473,68 @@ function readToolList(file, label) {
     if (e && e.isInputError) throw e;
     throw inputError(`cannot read ${label.toLowerCase()} "${cleanText(file)}": ${cleanText(e && e.message ? e.message : e)}`);
   }
-  try { return validateDoc(JSON.parse(raw), label); }
+  try { const doc = JSON.parse(raw); return label === "Lock file" ? doc : validateDoc(doc, label); }
   catch (e) {
     if (e && e.isInputError) throw e;
     throw inputError(`${label} "${cleanText(file)}" is not valid JSON: ${cleanText(e && e.message ? e.message : e)}`);
   }
 }
 
+const USAGE = `Usage:
+  tapis <tools.json> [--baseline <old-tools.json>] [--json]
+  tapis approve <tools.json> --by <name> [--lock <file>]
+  tapis check <tools.json> [--lock <file>] [--json]`;
+const DEFAULT_LOCK = "tapis.lock.json";
+
+/* Reads the command line. Anything it does not know stops the run: a typing
+ * mistake must never look like a passed check. */
+function readArgs(args) {
+  const command = ["approve", "check"].includes(args[0]) ? args[0] : "audit";
+  const takes = { audit: ["--baseline"], approve: ["--by", "--lock"], check: ["--lock"] }[command];
+  const out = { command, json: false }, files = [];
+  for (let i = command === "audit" ? 0 : 1; i < args.length; i++) {
+    const a = args[i], eq = a.indexOf("="), name = a.startsWith("--") && eq > 0 ? a.slice(0, eq) : a;
+    if (a === "--json" && command !== "approve") out.json = true;
+    else if (takes.includes(name)) {
+      const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+      if (!v || !v.trim() || (eq < 0 && v.startsWith("--"))) throw inputError(`${name} needs ${name === "--by" ? "a name" : "a file path"}`);
+      if (out[name.slice(2)]) throw inputError(`${name} was given twice`);
+      out[name.slice(2)] = v;
+    } else if (a.startsWith("-")) throw inputError(`unknown option "${a}"\n${USAGE}`);
+    else files.push(a);
+  }
+  if (!files.length) throw inputError(`no tool list was given\n${USAGE}`);
+  if (files.length > 1) throw inputError(`one tool list at a time, but ${files.length} were given: ${files.join(", ")}`);
+  if (command === "approve" && !out.by) throw inputError("approve needs --by <name>, so the lock file says who approved the list");
+  return { ...out, file: files[0], lock: out.lock || DEFAULT_LOCK };
+}
+
 function main() {
-  const args = process.argv.slice(2);
-  const bIdx = args.indexOf("--baseline");
-  if (bIdx >= 0 && (bIdx + 1 >= args.length || args[bIdx + 1].startsWith("--"))) {
-    console.error("tapis: --baseline needs a file path");
-    process.exit(2);
-  }
-  const baselineFile = bIdx >= 0 ? args[bIdx + 1] : null;
-  const file = args.find((a, i) => !a.startsWith("--") && (bIdx < 0 || i !== bIdx + 1));
-  if (!file) { console.error("Usage: tapis <tools.json> [--baseline <old-tools.json>] [--json]"); process.exit(2); }
-  let doc, baseline;
+  const fail = e => { console.error(`tapis: ${String(e && e.message ? e.message : e).split("\n").map(cleanText).join("\n")}`); process.exit(2); };
+  let o, doc, baseline = null, lock = null, findings, coverage;
   try {
-    doc = readToolList(file, "Tool list");
-    baseline = baselineFile ? readToolList(baselineFile, "Baseline") : null;
-  } catch (e) {
-    console.error(`tapis: ${cleanText(e && e.message ? e.message : e)}`);
-    process.exit(2);
-  }
-  let findings, coverage;
-  try { ({ findings, coverage } = audit(doc, baseline)); }
-  catch (e) {
-    console.error(`tapis: ${cleanText(e && e.message ? e.message : e)}`);
-    process.exit(2);
-  }
+    o = readArgs(process.argv.slice(2));
+    doc = readToolList(o.file, "Tool list");
+    if (o.command === "approve") {
+      const { findings: found } = audit(doc, null), n = found.filter(f => f.verdict === "confirmed").length, made = makeLock(doc, o.by.trim());
+      fs.writeFileSync(o.lock, JSON.stringify(made, null, 2) + "\n");
+      console.log(`Tapis: ${cleanText(made.approvedBy)} approved ${made.tools.length} tools from ${cleanText(made.server)} at ${made.approvedAt}.\nSaved to ${cleanText(o.lock)}. Keep it with your code, and run "tapis check" before each use.`);
+      if (found.length) console.log(`Note: the audit has ${found.length} findings, ${n} of them confirmed. Approving does not clear them, and confirmed ones still fail "tapis check". Run "tapis ${cleanText(o.file)}" to read them.`);
+      process.exit(0);
+    }
+    if (o.command === "check") { lock = readToolList(o.lock, "Lock file"); baseline = readLock(lock); }
+    else if (o.baseline) baseline = readToolList(o.baseline, "Baseline");
+    ({ findings, coverage } = audit(doc, baseline));
+    if (lock) coverage.approved = { by: lock.approvedBy, at: lock.approvedAt, lock: o.lock };
+  } catch (e) { fail(e); }
   const confirmed = findings.some(f => f.verdict === "confirmed");
-  if (args.includes("--json")) {
+  if (o.json) {
     console.log(JSON.stringify({ findings, coverage }, null, 2));
     process.exit(confirmed ? 1 : 0);
   }
   const c = cleanText;
-  console.log(`Tapis: audit of ${c(coverage.server)} (${coverage.toolsChecked} tools)\n`);
+  console.log(`Tapis: audit of ${c(coverage.server)} (${coverage.toolsChecked} tools)`);
+  console.log(coverage.approved ? `Compared with the list ${c(coverage.approved.by)} approved at ${c(coverage.approved.at)}.\n` : baseline ? `Compared with the baseline ${c(o.baseline)}.\n` : "No baseline was compared.\n");
   if (!findings.length) console.log("No findings. The tool list shows no poisoning patterns, mismatches or scope concerns.");
   for (const f of findings) {
     console.log(`[${c(f.severity).toUpperCase()}] [${c(f.verdict)}] ${c(f.tool)}: ${c(f.title)}`);
@@ -425,4 +551,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { audit, validateDoc, cleanText };
+module.exports = { audit, validateDoc, cleanText, makeLock, readLock, fingerprint };

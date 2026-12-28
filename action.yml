@@ -8,6 +8,10 @@ inputs:
   tools:
     description: Path to the MCP tool-list JSON file to audit
     required: true
+  lock:
+    description: Path to a lock file made with "tapis approve". Any change since that approval fails the build. Use this or baseline, not both
+    required: false
+    default: ""
   baseline:
     description: Path to a previously approved tool-list JSON file for rug-pull diffing
     required: false
@@ -24,8 +28,14 @@ runs:
         TAPIS_ACTION_PATH: ${{ github.action_path }}
         TAPIS_TOOLS: ${{ inputs.tools }}
         TAPIS_BASELINE: ${{ inputs.baseline }}
+        TAPIS_LOCK: ${{ inputs.lock }}
       run: |
-        if [ -n "$TAPIS_BASELINE" ]; then
+        if [ -n "$TAPIS_BASELINE" ] && [ -n "$TAPIS_LOCK" ]; then
+          echo "tapis: give a lock file or a baseline, not both" >&2
+          exit 2
+        elif [ -n "$TAPIS_LOCK" ]; then
+          node "$TAPIS_ACTION_PATH/bin/tapis.js" check "$TAPIS_TOOLS" --lock "$TAPIS_LOCK"
+        elif [ -n "$TAPIS_BASELINE" ]; then
           node "$TAPIS_ACTION_PATH/bin/tapis.js" "$TAPIS_TOOLS" --baseline "$TAPIS_BASELINE"
         else
           node "$TAPIS_ACTION_PATH/bin/tapis.js" "$TAPIS_TOOLS"
